@@ -1,0 +1,86 @@
+name: Sync Upstream
+
+on:
+  schedule:
+    - cron: "0 */6 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  issues: write
+
+concurrency:
+  group: sync-upstream
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout fork main
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Fetch upstream and sync changes
+        id: sync
+        env:
+          UPSTREAM_URL: https://github.com/walterwhite-69/Anivexa-API.git
+          UPSTREAM_BRANCH: main
+          TARGET_BRANCH: main
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git remote add upstream "$UPSTREAM_URL"
+          git fetch upstream "$UPSTREAM_BRANCH" --tags
+
+          BEHIND=$(git rev-list --count "HEAD..upstream/$UPSTREAM_BRANCH")
+          echo "behind=$BEHIND" >> "$GITHUB_OUTPUT"
+          if [ "$BEHIND" -eq 0 ]; then
+            echo "Fork is already up to date with upstream/$UPSTREAM_BRANCH."
+            exit 0
+          fi
+
+          if git merge --ff-only "upstream/$UPSTREAM_BRANCH"; then
+            echo "Fast-forwarded $BEHIND commit(s)."
+          elif git merge --no-edit "upstream/$UPSTREAM_BRANCH"; then
+            echo "Merged $BEHIND commit(s) from upstream/$UPSTREAM_BRANCH."
+          else
+            git merge --abort || true
+            echo "conflict=true" >> "$GITHUB_OUTPUT"
+            echo "Merge conflict detected while syncing upstream/$UPSTREAM_BRANCH."
+            exit 0
+          fi
+
+          if git push origin "HEAD:$TARGET_BRANCH"; then
+            echo "pushed=true" >> "$GITHUB_OUTPUT"
+            echo "Successfully pushed synced changes to origin/$TARGET_BRANCH."
+          else
+            echo "push_failed=true" >> "$GITHUB_OUTPUT"
+            echo "Push failed (if upstream modified .github/workflows/*, sync once using a PAT with workflow scope or GitHub UI Sync Fork)."
+          fi
+
+      - name: Open issue on conflict or workflow push block
+        if: steps.sync.outputs.conflict == 'true' || steps.sync.outputs.push_failed == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          IS_CONFLICT: ${{ steps.sync.outputs.conflict }}
+        run: |
+          set -euo pipefail
+          TITLE="Upstream sync needs manual attention"
+          if [ "$IS_CONFLICT" = "true" ]; then
+            BODY="Automated upstream sync detected merge conflicts with \`walterwhite-69/Anivexa-API:main\`. Resolve locally or click **Sync fork** on GitHub."
+          else
+            BODY="Automated upstream sync merged new commits from \`walterwhite-69/Anivexa-API:main\`, but pushing was rejected (likely because upstream changed files under \`.github/workflows/\`). Sync manually using GitHub's **Sync fork** button or a PAT with \`workflow\` scope."
+          fi
+
+          EXISTING=$(gh issue list --state open --search "\"$TITLE\" in:title" --json number --jq '.[0].number // empty')
+          if [ -n "$EXISTING" ]; then
+            gh issue comment "$EXISTING" --body "$BODY"
+          else
+            gh issue create --title "$TITLE" --body "$BODY"
+          fi
